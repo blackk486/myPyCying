@@ -9,83 +9,91 @@ class SIREN(nn.Module):
         return torch.sin(x)
 
 class AtomicLayer(nn.Module):
-    def __init__(self, d_model, hid_width, opt_size, L=32):
+    def __init__(self, d_model, hid_width, L, N):
         super().__init__()
         self.d_model = d_model
         self.hid_width = hid_width
-        self.opt_size = opt_size
         self.L = L
+        self.N = N
 
-        self.ato_weight = nn.Parameter(torch.zeros(opt_size, d_model, d_model), requires_grad=True)
+        self.ato_weight = nn.Parameter(torch.zeros(N, d_model, d_model), requires_grad=True)
 
-        self.env_weight = nn.Parameter(torch.zeros(opt_size, d_model, d_model), requires_grad=True)
-
-        self.env_linear = nn.Linear(2*d_model, d_model, bias=False)
+        self.env_weight = nn.Parameter(torch.zeros(N, d_model, d_model), requires_grad=True)
 
         self.fnn_ato = nn.Sequential(
             nn.Linear(d_model, hid_width),
-            SIREN(),
+            nn.SiLU(),
             nn.Linear(hid_width, d_model)
         )
 
         self.fnn_env = nn.Sequential(
             nn.Linear(d_model, hid_width),
-            SIREN(),
+            nn.SiLU(),
             nn.Linear(hid_width, d_model)
         )
 
+        self.env_tensor_env = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            SIREN()
+        )
+        self.env_tensor_ato = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            SIREN()
+        )
+        self.env_cutoff = nn.Sequential(
+            nn.Linear(1, d_model),
+            SIREN()
+        )
+        self.env_tensor_linear = nn.Linear(d_model, d_model, bias=False)
+        self.env_merge_norm = nn.RMSNorm(d_model)
+
         self.env_norm_in = nn.RMSNorm(d_model)
         self.env_norm_out = nn.RMSNorm(d_model)
-        
+
+        self.ato_tensor_env = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            SIREN()
+        )
+        self.ato_cutoff = nn.Sequential(
+            nn.Linear(1, d_model),
+            SIREN()
+        )
+        self.ato_tensor_linear = nn.Linear(d_model, d_model, bias=False)
+
         self.ato_norm_in = nn.RMSNorm(d_model)
         self.ato_norm_out = nn.RMSNorm(d_model)
 
+        self.merge_norm = nn.RMSNorm(d_model)
 
-    def forward(self, ato_emb, ato_env, expijk, expijk_count, srij):
-        ato_env = self.env_linear(torch.cat([ato_env,ato_emb[...,None,:].expand(*ato_env.shape)],dim=-1))
-
-        env_field = torch.einsum(
-            'B N M d, B N M s -> B N d s',
-            ato_env * srij,
-            expijk
-        )
-        
-        ato_emb = self.atom_probe(ato_emb, env_field)
-
-        env_field = torch.einsum(
-            'B N d s, B N M s -> B N M d s',
-            env_field / expijk_count,
-            expijk
+    def forward(self, ato_emb, neb_matrix, rel_disij, J0ij, J0ijk, srij):        
+        ato_env = torch.take_along_dim(
+            ato_emb[:,None,:],
+            neb_matrix[...,None],
+            dim=2
         )
 
-        ato_env = self.env_probe(ato_env, env_field)
+        ato_env = self.merge_norm(self.env_tensor_linear(self.env_tensor_ato(ato_emb)[...,None,:] * self.env_tensor_env(ato_env) * self.env_cutoff(rel_disij[...,None]) * srij) + ato_env)
 
-        return ato_emb, ato_env
+        env_probe = torch.einsum(
+            'B N M n, B N M O s, s n m -> B N O m',
+            ato_env,
+            J0ijk,
+            self.env_weight
+        )
 
-    def atom_probe(self, ato_emb, env_field):
-        atom_probe = torch.einsum(
-            'B N n s, B N n, s n m -> B N m',
-            env_field,
-            ato_emb,
+        ato_env = self.env_norm_in(env_probe + ato_env)
+        ato_env = self.env_norm_out(self.fnn_env(ato_env) + ato_env)
+
+        ato_env = self.ato_tensor_linear(self.ato_tensor_env(ato_env) * self.ato_cutoff(rel_disij[...,None]) * srij)
+
+        ato_probe = torch.einsum(
+            'B N M n, B N M s, s n m -> B N m',
+            ato_env,
+            J0ij,
             self.ato_weight
-        ) / self.L**3
-        
-        ato_emb = self.ato_norm_in(atom_probe + ato_emb)
-        
+        )
+
+        ato_emb = self.ato_norm_in(ato_probe + ato_emb)
         ato_emb = self.ato_norm_out(self.fnn_ato(ato_emb) + ato_emb)
 
         return ato_emb
-
-    def env_probe(self, ato_env, env_field):
-        env_probe = torch.einsum(
-            'B N M n s, B N M n, s n m -> B N M m',
-            env_field,
-            ato_env,
-            self.env_weight
-        ) / self.L**3
-        
-        ato_env = self.env_norm_in(env_probe + ato_env)
-
-        ato_env = self.env_norm_out(self.fnn_env(ato_env) + ato_env)
-
-        return ato_env
